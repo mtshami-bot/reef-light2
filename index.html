@@ -21,14 +21,14 @@ label{display:block}input[type=text]{width:100%;min-height:48px;font-size:16px;p
 [hidden]{display:none!important}
 </style></head><body><main>
 <h1>Reef light sender</h1>
-<p class="soft">Schedule for Fluval Reef Nano 4.0 lights</p>
+<p class="soft">Schedule for Fluval Reef Nano 4.0 lights, version 2</p>
 <div id="chart"></div>
 <ul id="points"></ul>
 <label class="tick" id="brightRow" hidden><input type="checkbox" id="bright"><span id="brightText"></span></label>
 
 <h2>Send it</h2>
 <p id="status" role="status" aria-live="polite">Close the FluvalConnect app first, then connect.</p>
-<button class="main" id="connect">Connect to a light</button>
+<button class="main" id="connect">Find my Fluval lights</button>
 <button id="any">Light not listed? Show all devices</button>
 <div id="linked" hidden>
   <h2 id="lightName"></h2>
@@ -50,11 +50,14 @@ label{display:block}input[type=text]{width:100%;min-height:48px;font-size:16px;p
 // Protocol: https://github.com/SH1FT-W/fluval (tested by its author on a Reef Nano 4.0)
 const $ = id => document.getElementById(id);
 const SVC = '0000fff0-0000-1000-8000-00805f9b34fb', OUT = '0000fff2-0000-1000-8000-00805f9b34fb', IN = '0000fff1-0000-1000-8000-00805f9b34fb';
+// The Reef Nano 4.0 announces service 0200, so it can be found even when the phone shows no name.
+const AD = '00000200-0000-1000-8000-00805f9b34fb';
 const NAMES = ['pink', 'cyan', 'blue', 'purple', 'cold white'];
 const COLORS = ['#f0569a', '#1fb5cf', '#2f5bff', '#8a3ffc', '#9fb4d8'];
 const MODES = ['Manual', 'Auto', 'Pro'], LIMIT = 30;
 const DEFAULT = '1300.0.0.0.0.0_1330.20.20.20.20.20_1800.20.20.20.20.20_1830.0.0.0.0.0';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const within = (job, ms, text) => Promise.race([job, sleep(ms).then(() => { throw Error(text); })]);
 const same = (a, b) => !!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]);
 let plan, link = null, busy = false;
 
@@ -134,7 +137,10 @@ class Light {
   constructor(device) { this.device = device; this.buf = null; this.done = null; }
   async open() {
     this.device.addEventListener('gattserverdisconnected', () => { if (link === this) { link = null; buttons(); if (!busy) say('Disconnected.'); } });
-    const gatt = await this.device.gatt.connect(), svc = await gatt.getPrimaryService(SVC);
+    const gatt = await within(this.device.gatt.connect(), 15000, 'That device did not answer. Close FluvalConnect on every phone, move closer and try again.');
+    let svc;
+    try { svc = await within(gatt.getPrimaryService(SVC), 10000, ''); }
+    catch { throw Error('That device is not a Fluval 4.0 light. Nothing was changed. Try another one.'); }
     this.out = await svc.getCharacteristic(OUT);
     const inn = await svc.getCharacteristic(IN);
     inn.addEventListener('characteristicvaluechanged', e => { const v = e.target.value; this.hear(new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice()); });
@@ -196,9 +202,10 @@ async function run(job) {
   if (busy) return; busy = true; buttons();
   try { await job(); }
   catch (e) {
-    if (e.name === 'NotFoundError') say('No light chosen. Move closer, close FluvalConnect, then try again.');
-    else if (e.name === 'SecurityError') say('This browser is blocking Bluetooth on this page.', 'bad');
-    else say(e.message || String(e), 'bad');
+    // Bluefy reports a closed chooser (or Bluetooth being off) as the bare number 2.
+    if (e === 2 || e?.name === 'NotFoundError') say('No light chosen. If the list was empty, check that Bluetooth is on and FluvalConnect is closed on every phone.');
+    else if (e?.name === 'SecurityError') say('This browser is blocking Bluetooth on this page.', 'bad');
+    else say(e?.message || `Bluetooth error: ${e}`, 'bad');
   }
   busy = false; buttons();
 }
@@ -207,7 +214,7 @@ const join = options => run(async () => {
   const l = new Light(await navigator.bluetooth.requestDevice({...options, optionalServices: [SVC]}));
   say('Connecting...');
   try { await l.open(); const v = await l.read(); link = l; show(l, v); }
-  catch (e) { link = null; l.device.gatt.disconnect(); throw e.name === 'NotFoundError' ? Error('That device is not a Fluval 4.0 light.') : e; }
+  catch (e) { link = null; try { l.device.gatt.disconnect(); } catch {} throw e; }
   say('Connected. Nothing has been changed yet.');
 });
 const push = (program, words) => run(async () => {
@@ -216,7 +223,7 @@ const push = (program, words) => run(async () => {
   if (!same(old, program)) { l.before = old; try { localStorage.setItem(key(l), JSON.stringify([...old])); } catch {} }
   show(l, await l.store(program)); say(words, 'ok');
 });
-$('connect').onclick = () => join({filters: [{namePrefix: 'ReefNano'}]});
+$('connect').onclick = () => join({filters: [{services: [AD]}, {services: [SVC]}, {namePrefix: 'ReefNano'}]});
 $('any').onclick = () => join({acceptAllDevices: true});
 $('send').onclick = () => push(blob(plan), 'Done. The light stored the schedule and is running it.\nDisconnect, then connect to your other light.');
 $('undo').onclick = () => push(recall(link), 'Done. The earlier schedule is back, running in Pro mode.');
