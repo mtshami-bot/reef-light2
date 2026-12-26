@@ -21,7 +21,7 @@ label{display:block}input[type=text]{width:100%;min-height:48px;font-size:16px;p
 [hidden]{display:none!important}
 </style></head><body><main>
 <h1>Reef light sender</h1>
-<p class="soft">Schedule for Fluval Reef Nano 4.0 lights, version 4</p>
+<p class="soft">Schedule for Fluval Reef Nano 4.0 lights, version 5</p>
 <div id="chart"></div>
 <ul id="points"></ul>
 <label class="tick" id="brightRow" hidden><input type="checkbox" id="bright"><span id="brightText"></span></label>
@@ -36,6 +36,8 @@ label{display:block}input[type=text]{width:100%;min-height:48px;font-size:16px;p
 <button id="one" hidden>Send to the connected light only</button>
 <button id="undo" hidden>Undo on both lights</button>
 <button id="bye" hidden>Disconnect</button>
+<button id="forget" hidden>Replace a light</button>
+<div id="sure" hidden><p>This only clears the page's memory. The lights keep their schedules.</p><button id="yes">Forget these lights</button><button id="no">Keep them</button></div>
 
 <h2>Change the schedule</h2>
 <p>Tell Claude what you want. Paste the code it gives you here, and your lights stay connected.</p>
@@ -54,11 +56,13 @@ const NAMES = ['pink', 'cyan', 'blue', 'purple', 'cold white'];
 const COLORS = ['#f0569a', '#1fb5cf', '#2f5bff', '#8a3ffc', '#9fb4d8'];
 const MODES = ['Manual', 'Auto', 'Pro'], LIMIT = 30;
 const DEFAULT = '1300.0.0.0.0.0_1330.20.20.20.20.20_1800.20.20.20.20.20_1830.0.0.0.0.0';
+const get = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
+const put = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const within = (job, ms, text) => Promise.race([job, sleep(ms).then(() => { throw Error(text); })]);
 const same = (a, b) => !!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]);
 const FLEET = 2;
-let plan, lights = [], known = [], busy = false;
+let plan, lights = [], busy = false;
 
 // Code: HHMM.pink.cyan.blue.purple.coldwhite joined by "_"
 function parse(text) {
@@ -105,20 +109,21 @@ function buttons() {
   $('brightRow').hidden = high <= LIMIT;
   $('brightText').textContent = `Yes, I want levels up to ${high}%`;
   const up = lights.filter(l => l.live), full = up.length >= FLEET, blocked = busy || (high > LIMIT && !$('bright').checked);
-  const away = lights.some(l => !l.live) || (known.length > 0 && lights.length < FLEET);
-  for (const id of ['connect', 'any', 'undo', 'bye', 'load', 'rejoin']) $(id).disabled = busy;
-  $('rejoin').hidden = !away;
+  const away = lights.some(l => !l.live), lost = lights.filter(l => !l.device);
+  for (const id of ['connect', 'any', 'undo', 'bye', 'load', 'rejoin', 'forget', 'yes', 'no']) $(id).disabled = busy;
+  $('rejoin').hidden = !away; $('rejoin').textContent = lost.length ? `Reconnect ${lost[0].name}` : 'Reconnect my lights';
+  $('forget').hidden = !lights.length || !$('sure').hidden;
   $('connect').hidden = lights.length >= FLEET; $('any').hidden = lights.length >= FLEET;
   $('connect').textContent = lights.length ? 'Add the second light' : 'Add a light';
   $('connect').className = away ? '' : 'main';
-  $('send').hidden = lights.length < FLEET; $('send').disabled = blocked;
+  $('send').hidden = lights.length < FLEET || lost.length > 0; $('send').disabled = blocked;
   $('one').hidden = up.length !== 1; $('one').disabled = blocked;
   $('undo').hidden = !up.some(undoable); $('undo').textContent = full ? 'Undo on both lights' : 'Undo on the connected light';
   $('bye').hidden = !up.length; $('bye').textContent = up.length > 1 ? 'Disconnect both' : 'Disconnect';
   $('fleet').replaceChildren(...lights.map(l => {
     const li = document.createElement('li'), b = document.createElement('b'), a = document.createElement('span'), c = document.createElement('span');
     b.textContent = l.name; a.className = 'soft';
-    a.textContent = (l.live ? 'Connected' : 'Not connected') + (l.state ? `. ${MODES[l.state.get(1)] || 'Unknown'} mode, power ${l.state.get(2) ? 'on' : 'off'}` : '');
+    a.textContent = (l.live ? 'Connected' : 'Remembered, not connected') + (l.state ? `. ${MODES[l.state.get(1)] || 'Unknown'} mode, power ${l.state.get(2) ? 'on' : 'off'}` : '');
     const match = l.state && l.state.get(1) === 2 && l.state.get(2) === true && same(l.state.get(13), blob(plan));
     c.textContent = l.state ? (match ? 'Running this schedule' : 'Not running this schedule yet') : ''; c.className = match ? 'ok' : 'bad';
     li.append(b, a, c); return li;
@@ -148,16 +153,31 @@ function cbor(d, p) {
   return [map, p];
 }
 class Light {
-  constructor(device) {
-    this.device = device; this.id = device.id || device.name; this.name = device.name || 'Fluval light';
+  constructor(id, name) {
+    this.id = id; this.name = name; this.device = null; this.old = false;
     this.buf = null; this.done = null; this.live = false; this.state = null;
     this.onData = e => { const v = e.target.value; this.hear(new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice()); };
-    device.addEventListener('gattserverdisconnected', () => { this.live = false; if (!busy) buttons(); });
+    this.onDrop = () => { this.live = false; if (!busy) buttons(); };
+  }
+  attach(device, old = false) {
+    if (this.device !== device) { this.device = device; device.addEventListener('gattserverdisconnected', this.onDrop); }
+    this.old = old; return this;
+  }
+  async link() {
+    const text = 'did not answer. Close FluvalConnect on every phone and move closer.';
+    if (!this.old || !this.device.watchAdvertisements) return within(this.device.gatt.connect(), 15000, text);
+    try { return await within(this.device.gatt.connect(), 8000, text); }
+    catch {
+      // After a reload some browsers must hear a remembered light before they can connect to it.
+      const heard = new Promise(ok => this.device.addEventListener('advertisementreceived', ok, {once: true}));
+      await within(this.device.watchAdvertisements(), 5000, text); await within(heard, 10000, text);
+      return within(this.device.gatt.connect(), 15000, text);
+    }
   }
   async open() {
     if (this.live) return;
     this.buf = null;
-    const gatt = await within(this.device.gatt.connect(), 15000, 'did not answer. Close FluvalConnect on every phone and move closer.');
+    const gatt = await this.link();
     let svc;
     try { svc = await within(gatt.getPrimaryService(SVC), 10000, ''); }
     catch { throw Error('is not a Fluval 4.0 light. Nothing was changed. Try another one.'); }
@@ -167,7 +187,7 @@ class Light {
     await inn.startNotifications();
     this.live = true;
   }
-  close() { this.live = false; try { this.device.gatt.disconnect(); } catch {} }
+  close() { this.live = false; if (this.device) try { this.device.gatt.disconnect(); } catch {} }
   hear(d) {
     // Long replies arrive in pieces: try as a new message, then as a continuation.
     const tries = d[0] === 0xD2 || d[0] === 0xD1 ? [d] : [];
@@ -226,7 +246,7 @@ function undoable(l) {
 }
 const named = (l, e) => Error(`${l.name} ${e?.message || `failed (${e})`}`);
 async function ready(l) {
-  try { await l.open(); await l.read(); }
+  try { await l.open(); await l.read(); l.old = false; }
   catch (e) { l.close(); throw named(l, e); }
 }
 async function run(job) {
@@ -244,12 +264,18 @@ function summary() {
   const up = lights.filter(l => l.live).length;
   say(up >= FLEET ? 'Both lights connected. Nothing has been changed yet.' : 'One light connected. Now add the second one.');
 }
-const join = options => run(async () => {
+const FIND = {filters: [{services: [AD]}, {services: [SVC]}, {namePrefix: 'ReefNano'}]};
+const is = (l, d) => l.id === d.id || (!!d.name && l.name === d.name);
+const remember = () => put('fleet', lights.map(l => ({id: l.id, name: l.name})));
+async function pick(options) {
   if (!navigator.bluetooth) throw Error('This browser has no Bluetooth. On iPhone open this page in Bluefy; on Android use Chrome.');
-  const l = new Light(await navigator.bluetooth.requestDevice({...options, optionalServices: [SVC]}));
-  if (lights.some(x => x.id === l.id)) throw Error(`${l.name} is already added. Pick the other light.`);
+  return navigator.bluetooth.requestDevice({...options, optionalServices: [SVC]});
+}
+const join = options => run(async () => {
+  const d = await pick(options), l = new Light(d.id || d.name, d.name || 'Fluval light').attach(d);
+  if (lights.some(x => is(x, d))) throw Error(`${l.name} is already added. Pick the other light.`);
   say('Connecting...');
-  await ready(l); lights.push(l); summary();
+  await ready(l); lights.push(l); remember(); summary();
 });
 // Every light must answer before any light is changed, so the pair stays matched.
 const fleet = (which, work, words) => run(async () => {
@@ -267,39 +293,64 @@ const send = which => fleet(which, async l => {
   const program = blob(plan);
   if (!same(l.state.get(13), program) || l.state.get(1) !== 2) {
     l.before = {pro: l.state.get(13), mode: l.state.get(1)};
-    try { localStorage.setItem(key(l), JSON.stringify({pro: [...l.before.pro], mode: l.before.mode})); } catch {}
+    put(key(l), {pro: [...l.before.pro], mode: l.before.mode});
   }
   await l.store(program, 2);
+  put('plan', plan.map(p => [String(p[0]).padStart(2, '0') + String(p[1]).padStart(2, '0'), ...p.slice(2)].join('.')).join('_'));
 }, which.length > 1 ? 'Done. Both lights are running this schedule.' : 'Done. This light is running the schedule.');
-$('connect').onclick = () => join({filters: [{services: [AD]}, {services: [SVC]}, {namePrefix: 'ReefNano'}]});
+$('connect').onclick = () => join(FIND);
 $('any').onclick = () => join({acceptAllDevices: true});
 $('send').onclick = () => send([...lights]);
 $('one').onclick = () => send(lights.filter(l => l.live));
 $('undo').onclick = () => fleet(lights.filter(l => l.live && undoable(l)), l => { const b = recall(l); return l.store(b.pro, b.mode); }, 'Done. The earlier schedule and mode are back.');
 $('bye').onclick = () => { lights.forEach(l => l.close()); buttons(); say('Disconnected. The lights keep running their stored schedule.'); };
-$('rejoin').onclick = () => run(async () => {
+async function revive() {
   const problems = [];
-  for (const d of known) if (lights.length < FLEET && !lights.some(l => l.id === (d.id || d.name))) lights.push(new Light(d));
-  for (const l of [...lights]) {
-    if (l.live) continue;
+  for (const l of lights) {
+    if (l.live || !l.device) continue;
     say(`Connecting to ${l.name}...`);
-    try { await ready(l); } catch (e) { problems.push(e.message); if (!l.state) { lights = lights.filter(x => x !== l); known = known.filter(d => (d.id || d.name) !== l.id); } }
+    try { await ready(l); } catch (e) { problems.push(e.message); if (l.old) l.device = null; }
     buttons();
   }
-  if (problems.length) throw Error(problems.join('\n') + '\nTry again, or add the light from the list.');
-  summary();
+  const lost = lights.filter(l => !l.device);
+  if (problems.length) throw Error(problems.join('\n') + '\nTap Reconnect to try again.');
+  if (lost.length) say(`Tap Reconnect ${lost[0].name}.`); else summary();
+}
+$('rejoin').onclick = () => run(async () => {
+  const lost = lights.filter(l => !l.device);
+  if (lost.length) {
+    // The browser forgot this one, so it needs one tap in the browser's own list.
+    const d = await pick(FIND), l = lights.find(x => is(x, d));
+    if (!l) throw Error(`That is not one of your two lights. Pick ${lost[0].name}.`);
+    if (!l.live) l.attach(d);
+  }
+  await revive();
 });
-// Some browsers remember lights already allowed on this page.
-(async () => {
-  try { known = (await navigator.bluetooth.getDevices()).filter(d => /^ReefNano/i.test(d.name || '')).slice(0, FLEET); } catch { known = []; }
-  if (known.length) buttons();
-})();
+$('forget').onclick = () => { $('sure').hidden = false; buttons(); };
+$('no').onclick = () => { $('sure').hidden = true; buttons(); };
+$('yes').onclick = () => { lights.forEach(l => l.close()); lights = []; remember(); $('sure').hidden = true; buttons(); say('Lights forgotten. Add two lights to start again.'); };
+// Bring back the saved pair on every visit. This only reads the lights.
+function restore() {
+  const saved = get('fleet');
+  if (Array.isArray(saved)) lights = saved.slice(0, FLEET).map(x => new Light(x.id, x.name));
+  if (!navigator.bluetooth?.getDevices) { if (lights.length) say(`Your lights are remembered. Tap Reconnect ${lights[0].name}.`); return buttons(); }
+  run(async () => {
+    let allowed = []; try { allowed = [...await within(navigator.bluetooth.getDevices(), 5000, '')]; } catch {}
+    if (!lights.length && !Array.isArray(saved)) {
+      const reef = allowed.filter(d => /^ReefNano/i.test(d.name || ''));
+      if (reef.length <= FLEET) lights = reef.map(d => new Light(d.id || d.name, d.name));
+      if (lights.length) remember();
+    }
+    for (const l of lights) { const d = allowed.find(x => is(l, x)); if (d) l.attach(d, true); }
+    if (lights.length) await revive();
+  });
+}
 $('bright').onchange = buttons;
 $('load').onclick = () => { try { use($('code').value); say('New schedule loaded. Check it above, then send it.'); scrollTo(0, 0); } catch (e) { say(e.message, 'bad'); $('status').scrollIntoView({block: 'center'}); } };
 function fromLink() {
-  if (location.hash.length < 2) return use(DEFAULT);
+  if (location.hash.length < 2) { try { return use(get('plan') || DEFAULT); } catch { return use(DEFAULT); } }
   try { use(location.hash); } catch (e) { const kept = plan ? 'last good' : 'default'; if (!plan) use(DEFAULT); say(`${e.message} Showing the ${kept} schedule instead.`, 'bad'); }
 }
-addEventListener('hashchange', fromLink); fromLink();
+addEventListener('hashchange', fromLink); fromLink(); restore();
 }
 </script></body></html>
