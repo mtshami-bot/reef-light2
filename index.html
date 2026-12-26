@@ -21,7 +21,7 @@ label{display:block}input[type=text]{width:100%;min-height:48px;font-size:16px;p
 [hidden]{display:none!important}
 </style></head><body><main>
 <h1>Reef light sender</h1>
-<p class="soft">Schedule for Fluval Reef Nano 4.0 lights, version 2</p>
+<p class="soft">Schedule for Fluval Reef Nano 4.0 lights, version 3</p>
 <div id="chart"></div>
 <ul id="points"></ul>
 <label class="tick" id="brightRow" hidden><input type="checkbox" id="bright"><span id="brightText"></span></label>
@@ -159,14 +159,23 @@ class Light {
     }
     this.buf = tries.length ? tries[tries.length - 1] : null;
   }
-  async write(bytes) {
-    for (let i = 0; i < bytes.length; i += 20) {
-      const part = Uint8Array.from(bytes.slice(i, i + 20));
-      if (this.out.writeValueWithoutResponse) await this.out.writeValueWithoutResponse(part);
-      else await this.out.writeValue(part);
-      await sleep(20);
-    }
+  // Each command goes out whole: the light does not join split commands. The longest is 90 bytes.
+  async write(bytes, confirm = false) {
+    const data = Uint8Array.from(bytes), o = this.out;
+    if (confirm && o.writeValueWithResponse) await o.writeValueWithResponse(data);
+    else if (!confirm && o.writeValueWithoutResponse) await o.writeValueWithoutResponse(data);
+    else await o.writeValue(data);
     await sleep(250);
+  }
+  // Send, then read back until the light shows the change; it can take a few seconds to save.
+  async apply(bytes, ok, problem) {
+    let v, note = '';
+    for (const confirm of [false, true]) {
+      try { await this.write(bytes, confirm); } catch (e) { note += ` [${confirm ? 'B' : 'A'}: ${e?.message || e}]`; continue; }
+      for (let i = 0; i < 4; i++) { v = await this.read(); if (ok(v)) return v; await sleep(800); }
+      note += ` [${confirm ? 'B' : 'A'}: no change]`;
+    }
+    throw Error(problem + note);
   }
   async read() {
     for (const wait of [4000, 8000]) {
@@ -178,25 +187,23 @@ class Light {
     }
     throw Error('The light connected but did not report its settings.');
   }
-  async store(program) {
+  async store(program, mode) {
     const n = new Date();
     await this.write([0xCD, n.getFullYear() % 100, n.getMonth() + 1, n.getDate(), n.getDay() || 7, n.getHours(), n.getMinutes(), n.getSeconds()]);
-    await this.write([0xD1, 0xA1, 13, ...(program.length < 24 ? [0x40 | program.length] : [0x58, program.length]), ...program]);
-    if (!same((await this.read()).get(13), program)) throw Error('The light did not store the schedule. Its mode was not changed.');
-    await this.write([0xD1, 0xA2, 1, 2, 2, 0xF5]);           // Pro mode, power on
-    const v = await this.read();
-    if (v.get(1) !== 2 || v.get(2) !== true) throw Error('Schedule stored, but the light did not switch to Pro mode.');
-    return v;
+    await this.apply([0xD1, 0xA1, 13, ...(program.length < 24 ? [0x40 | program.length] : [0x58, program.length]), ...program],
+      v => same(v.get(13), program), 'The light did not store the schedule. Its mode was not changed.');
+    return this.apply([0xD1, 0xA2, 1, mode, 2, 0xF5], v => v.get(1) === mode && v.get(2) === true,
+      `Schedule stored, but the light did not switch to ${MODES[mode]} mode.`);
   }
 }
 const key = l => 'before:' + (l.device.id || l.device.name);
-function recall(l) { if (l.before) return l.before; try { const s = JSON.parse(localStorage.getItem(key(l))); return s && Uint8Array.from(s); } catch { return null; } }
+function recall(l) { if (l.before) return l.before; try { const s = JSON.parse(localStorage.getItem(key(l))); return s && (Array.isArray(s) ? {pro: Uint8Array.from(s), mode: 2} : {pro: Uint8Array.from(s.pro), mode: s.mode}); } catch { return null; } }
 function show(l, v) {
   const now = v.get(13);
   $('lightName').textContent = l.device.name || 'Connected light';
   $('mode').textContent = `Mode: ${MODES[v.get(1)] || 'unknown'}, power ${v.get(2) ? 'on' : 'off'}. Stored Pro schedule:`;
   list($('stored'), unblob(now));
-  const b = recall(l); $('undo').hidden = !b || !b[0] || same(b, now);
+  const b = recall(l); $('undo').hidden = !b || !b.pro[0] || (same(b.pro, now) && b.mode === v.get(1));
 }
 async function run(job) {
   if (busy) return; busy = true; buttons();
@@ -217,16 +224,21 @@ const join = options => run(async () => {
   catch (e) { link = null; try { l.device.gatt.disconnect(); } catch {} throw e; }
   say('Connected. Nothing has been changed yet.');
 });
-const push = (program, words) => run(async () => {
-  const l = link; say('Sending...');
-  const old = (await l.read()).get(13);
-  if (!same(old, program)) { l.before = old; try { localStorage.setItem(key(l), JSON.stringify([...old])); } catch {} }
-  show(l, await l.store(program)); say(words, 'ok');
+const push = (program, mode, words, keep) => run(async () => {
+  const l = link; say('Sending. This can take up to a minute.');
+  if (keep) {
+    const v = await l.read();
+    if (!same(v.get(13), program) || v.get(1) !== mode) {
+      l.before = {pro: v.get(13), mode: v.get(1)};
+      try { localStorage.setItem(key(l), JSON.stringify({pro: [...l.before.pro], mode: l.before.mode})); } catch {}
+    }
+  }
+  show(l, await l.store(program, mode)); say(words, 'ok');
 });
 $('connect').onclick = () => join({filters: [{services: [AD]}, {services: [SVC]}, {namePrefix: 'ReefNano'}]});
 $('any').onclick = () => join({acceptAllDevices: true});
-$('send').onclick = () => push(blob(plan), 'Done. The light stored the schedule and is running it.\nDisconnect, then connect to your other light.');
-$('undo').onclick = () => push(recall(link), 'Done. The earlier schedule is back, running in Pro mode.');
+$('send').onclick = () => push(blob(plan), 2, 'Done. The light stored the schedule and is running it.\nDisconnect, then connect to your other light.', true);
+$('undo').onclick = () => { const b = recall(link); push(b.pro, b.mode, `Done. The earlier schedule is back, and the light is in ${MODES[b.mode]} mode again.`, false); };
 $('bye').onclick = () => { const l = link; link = null; l.device.gatt.disconnect(); buttons(); say('Disconnected. Connect to your other light when ready.'); };
 $('bright').onchange = buttons;
 $('load').onclick = () => { try { use($('code').value); say('New schedule loaded. Check it above, then send it.'); scrollTo(0, 0); } catch (e) { say(e.message, 'bad'); $('status').scrollIntoView({block: 'center'}); } };
